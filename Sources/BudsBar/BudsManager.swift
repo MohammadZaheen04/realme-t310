@@ -111,6 +111,20 @@ final class BudsManager: BudsDeviceProtocol {
         syncWithActiveDevice()
     }
 
+    var availableDevices: [DeviceEntry] {
+        activeDevice.availableDevices
+    }
+
+    func selectDevice(address: String) {
+        activeDevice.selectDevice(address: address)
+        syncWithActiveDevice()
+    }
+
+    func scanForDevices() {
+        activeDevice.scanForDevices()
+        syncWithActiveDevice()
+    }
+
     func set(mode: NoiseMode) {
         activeDevice.set(mode: mode)
         syncWithActiveDevice()
