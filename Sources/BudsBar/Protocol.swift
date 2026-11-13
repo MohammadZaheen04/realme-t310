@@ -377,6 +377,31 @@ public enum BudsProtocol {
         frames = drainFrames(from: &buffer)
         assert(frames.count == 1 && frames[0].opcode == opcodeNoiseModeAck, "0x0484 ACK opcode parses")
 
+        // A noise-mode frame (opcode 0x0402, type 0x03) must not change battery or charging state
+        let testBuds = Buds(forTesting: true)
+        testBuds.battery.left = 80
+        testBuds.battery.right = 85
+        testBuds.battery.enclosure = 70
+        testBuds.battery.isLeftCharging = true
+        testBuds.battery.isEnclosureCharging = true
+        testBuds.placement.left = .inCase
+        testBuds.placement.right = .inUse
+
+        buffer = bytes("aa 0b 00 00 04 02 9b 04 00 03 01 01 02")
+        frames = drainFrames(from: &buffer)
+        assert(frames.count == 1, "noise mode frame parsed")
+        testBuds.apply(frames[0])
+
+        assert(testBuds.mode == .transparency, "mode updated to transparency")
+        assert(testBuds.battery.left == 80, "battery left preserved")
+        assert(testBuds.battery.right == 85, "battery right preserved")
+        assert(testBuds.battery.enclosure == 70, "battery enclosure preserved")
+        assert(testBuds.battery.isLeftCharging == true, "charging left preserved")
+        assert(testBuds.battery.isRightCharging == false, "charging right preserved")
+        assert(testBuds.battery.isEnclosureCharging == true, "charging enclosure preserved")
+        assert(testBuds.placement.left == .inCase, "placement left preserved")
+        assert(testBuds.placement.right == .inUse, "placement right preserved")
+
         FileHandle.standardError.write(Data("BudsProtocol.selfCheck passed\n".utf8))
     }
 }

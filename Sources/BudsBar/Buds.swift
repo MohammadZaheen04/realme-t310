@@ -134,8 +134,9 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
     private var pollTimer: Timer?
     private var ticks = 0
 
-    override init() {
+    init(forTesting: Bool = false) {
         super.init()
+        guard !forTesting else { return }
         if let initial = Self.discoverDevice() {
             device = initial
             deviceInfo.bluetoothAddress = initial.addressString ?? ""
@@ -799,14 +800,16 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
         closeControlChannel()
     }
 
-    private func apply(_ frame: BudsProtocol.Frame) {
+    func apply(_ frame: BudsProtocol.Frame) {
         if frame.opcode == BudsProtocol.opcodeNoiseModeAck {
             if Self.isTracing {
                 let status = frame.payload.first.map { String(format: "%02x", $0) } ?? "00"
                 FileHandle.standardError.write(Data("MODE ACK received (status=\(status))\n".utf8))
             }
         }
-        if frame.opcode == BudsProtocol.opcodeBatteryReport || frame.opcode == BudsProtocol.opcodeStatusReport {
+        let isBatteryPayload = frame.opcode == BudsProtocol.opcodeBatteryReport ||
+            (frame.opcode == BudsProtocol.opcodeStatusReport && frame.payload.first == 0x01)
+        if isBatteryPayload {
             let pairs = BudsProtocol.extractBatteryPairs(from: frame.payload)
             
             var leftValue: UInt8?
