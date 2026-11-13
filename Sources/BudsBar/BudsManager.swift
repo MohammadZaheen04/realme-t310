@@ -50,9 +50,8 @@ final class BudsManager: BudsDeviceProtocol {
 
         let envForcedMock = ProcessInfo.processInfo.environment["BUDSBAR_MOCK"] != nil
         let savedMock = UserDefaults.standard.object(forKey: "budsbar_use_mock_device") as? Bool
-        // Default to mock if environment variable set, or if user explicitly chose it,
-        // or if real earbuds are not currently connected.
-        self.useMockDevice = envForcedMock || (savedMock ?? (!realBuds.isConnected))
+        // Default to real hardware; make mock opt-in via setting or environment variable.
+        self.useMockDevice = envForcedMock || (savedMock ?? false)
 
         // Hook up state callbacks from both backends
         self.realBuds.onStateChange = { [weak self] in

@@ -92,10 +92,21 @@ struct PanelView: View {
 
             // Name + status
             VStack(alignment: .leading, spacing: 1) {
-                Text(buds.name)
-                    .font(.system(size: 13, weight: .semibold))
-                    .lineLimit(1)
-                    .help(buds.name)
+                HStack(spacing: 6) {
+                    Text(buds.name)
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
+                        .help(buds.name)
+
+                    if buds.useMockDevice {
+                        Text("Simulation")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.purple)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Color.purple.opacity(0.15), in: Capsule())
+                    }
+                }
 
                 HStack(spacing: 4) {
                     Circle()
