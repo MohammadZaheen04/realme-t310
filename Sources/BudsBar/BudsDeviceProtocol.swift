@@ -142,12 +142,12 @@ public struct PlacementState: Equatable, Codable {
 
 public struct DeviceInfoState: Equatable, Codable {
     public var modelName: String = "realme Buds"
-    public var bluetoothAddress: String = "B0:38:E2:DE:E6:16"
+    public var bluetoothAddress: String = "00:00:00:00:00:00"
     public var firmwareVersion: String = "v1.0"
 
     public init(
         modelName: String = "realme Buds",
-        bluetoothAddress: String = "B0:38:E2:DE:E6:16",
+        bluetoothAddress: String = "00:00:00:00:00:00",
         firmwareVersion: String = "v1.0"
     ) {
         self.modelName = modelName

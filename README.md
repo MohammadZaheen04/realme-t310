@@ -1,5 +1,7 @@
 # Realme TWS Mac Controller
 
+A fork of [aniket-2308/Realme-TWS-Mac-Controller](https://github.com/aniket-2308/Realme-TWS-Mac-Controller).
+
 A macOS menu bar app for **realme / OPPO / OnePlus earbuds** that speak the OPOv1 control
 protocol. Shows per-earbud and case battery, switches between ANC / Off / Transparency with
 the three ANC strengths, and connects or disconnects the buds — none of which macOS exposes
@@ -23,13 +25,13 @@ a second; change it in the app and the phone follows.
 
 ## Install
 
-[![Download](https://img.shields.io/badge/Download-Realme%20TWS%20Mac%20Controller-blue?style=for-the-badge&logo=apple)](https://github.com/aniket-2308/Realme-TWS-Mac-Controller/releases/latest/download/Realme-TWS-Mac-Controller.zip)
+[![Download](https://img.shields.io/badge/Download-Realme%20TWS%20Mac%20Controller-blue?style=for-the-badge&logo=apple)](https://github.com/MohammadZaheen04/realme-t310/releases/latest/download/Realme-TWS-Mac-Controller.zip)
 
 Or paste this into Terminal — it downloads the latest release, installs it into
 `/Applications`, and launches it:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/aniket-2308/Realme-TWS-Mac-Controller/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/MohammadZaheen04/realme-t310/main/install.sh | sh
 ```
 
 The build is ad-hoc signed, not notarised. The script clears the quarantine flag for you;
@@ -187,7 +189,7 @@ Three traps worth knowing, all of which cost real debugging time here:
 
 ## Capturing the Bluetooth Protocol from the realme Link App
 
-This project puts all proprietary realme commands behind `BudsProtocol` and `BudsDeviceProtocol`. While ANC and Noise Mode commands are implemented and verified, other commands (Equalizer presets, custom 5-band EQ, touch gestures, low-latency mode, and find my buds) have clearly marked `// TODO: Paste captured packet bytes here` sections in [Protocol.swift](file:///Users/mohammadzaheen/Documents/Realme-TWS-Mac-Controller-source/Sources/BudsBar/Protocol.swift).
+This project puts all proprietary realme commands behind `BudsProtocol` and `BudsDeviceProtocol`. While ANC and Noise Mode commands are implemented and verified, other commands (Equalizer presets, custom 5-band EQ, touch gestures, low-latency mode, and find my buds) have clearly marked `// TODO: Paste captured packet bytes here` sections in [Protocol.swift](Sources/BudsBar/Protocol.swift).
 
 Here is how to capture the exact packet bytes from the official realme Link mobile app:
 
@@ -318,4 +320,4 @@ T500 Pro directly.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Not affiliated with realme, OPPO, OnePlus, or BBK Electronics.
+MIT — see [LICENSE](LICENSE). Fork of [aniket-2308/Realme-TWS-Mac-Controller](https://github.com/aniket-2308/Realme-TWS-Mac-Controller) by Mohammad Zaheen. Not affiliated with realme, OPPO, OnePlus, or BBK Electronics.

@@ -1,10 +1,10 @@
 #!/bin/sh
 # Downloads the latest release and installs it into /Applications.
-#   curl -fsSL https://raw.githubusercontent.com/aniket-2308/Realme-TWS-Mac-Controller/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/MohammadZaheen04/realme-t310/main/install.sh | sh
 set -e
 
 APP="Realme TWS Mac Controller.app"
-URL="https://github.com/aniket-2308/Realme-TWS-Mac-Controller/releases/latest/download/Realme-TWS-Mac-Controller.zip"
+URL="https://github.com/MohammadZaheen04/realme-t310/releases/latest/download/Realme-TWS-Mac-Controller.zip"
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT

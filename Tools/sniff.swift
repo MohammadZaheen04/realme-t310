@@ -11,7 +11,7 @@ import IOBluetooth
 
 setvbuf(stdout, nil, _IOLBF, 0)
 
-let address = "B0-38-E2-DE-E6-16"
+let address = "00-00-00-00-00-00"
 let besotaChannel: BluetoothRFCOMMChannelID = 13
 
 /// SDP service names, for labelling the trace.

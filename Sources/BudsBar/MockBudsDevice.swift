@@ -35,7 +35,7 @@ public final class MockBudsDevice: BudsDeviceProtocol {
 
     public var deviceInfo: DeviceInfoState = DeviceInfoState(
         modelName: "realme Buds Air 6 Pro",
-        bluetoothAddress: "B0:38:E2:DE:E6:16",
+        bluetoothAddress: "00:00:00:00:00:00",
         firmwareVersion: "v1.1.0.48"
     )
 
