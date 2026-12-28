@@ -14,6 +14,7 @@ public final class MockBudsDevice: BudsDeviceProtocol {
     public var isAvailable: Bool = true
     public var isControlChannelOpen: Bool = true
     public var isBusy: Bool = false
+    public var isChangingNoiseMode: Bool { false }
     public var lastError: String?
 
     public var battery: BatteryState = BatteryState(
@@ -62,12 +63,15 @@ public final class MockBudsDevice: BudsDeviceProtocol {
 
     // MARK: - Init & Persistence
 
-    public init() {
+    private let defaults: UserDefaults
+
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         loadPersistedSettings()
+        isControlChannelOpen = isConnected
     }
 
     private func loadPersistedSettings() {
-        let defaults = UserDefaults.standard
 
         if let savedName = defaults.string(forKey: Keys.name), !savedName.isEmpty {
             self.name = savedName
@@ -98,7 +102,7 @@ public final class MockBudsDevice: BudsDeviceProtocol {
             self.isConnected = true
             self.isControlChannelOpen = true
             self.isBusy = false
-            UserDefaults.standard.set(true, forKey: Keys.isConnected)
+            self.defaults.set(true, forKey: Keys.isConnected)
             self.onStateChange?()
         }
     }
@@ -113,7 +117,7 @@ public final class MockBudsDevice: BudsDeviceProtocol {
             self.isConnected = false
             self.isControlChannelOpen = false
             self.isBusy = false
-            UserDefaults.standard.set(false, forKey: Keys.isConnected)
+            self.defaults.set(false, forKey: Keys.isConnected)
             self.onStateChange?()
         }
     }
@@ -122,13 +126,7 @@ public final class MockBudsDevice: BudsDeviceProtocol {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         self.name = trimmed
-        UserDefaults.standard.set(trimmed, forKey: Keys.name)
-        onStateChange?()
-    }
-
-    public func forgetDevice() {
-        disconnect()
-        isPaired = false
+        defaults.set(trimmed, forKey: Keys.name)
         onStateChange?()
     }
 
@@ -143,19 +141,21 @@ public final class MockBudsDevice: BudsDeviceProtocol {
     }
 
     public func set(mode: NoiseMode) {
+        guard isConnected, isControlChannelOpen, !isBusy else { return }
         self.mode = mode
         if mode == .noiseCancellation && self.ancLevel == nil {
             self.ancLevel = .medium
         }
-        UserDefaults.standard.set(mode.rawValue, forKey: Keys.mode)
+        defaults.set(mode.rawValue, forKey: Keys.mode)
         onStateChange?()
     }
 
     public func set(ancLevel: ANCLevel) {
+        guard isConnected, isControlChannelOpen, !isBusy else { return }
         self.mode = .noiseCancellation
         self.ancLevel = ancLevel
-        UserDefaults.standard.set(NoiseMode.noiseCancellation.rawValue, forKey: Keys.mode)
-        UserDefaults.standard.set(ancLevel.rawValue, forKey: Keys.ancLevel)
+        defaults.set(NoiseMode.noiseCancellation.rawValue, forKey: Keys.mode)
+        defaults.set(ancLevel.rawValue, forKey: Keys.ancLevel)
         onStateChange?()
     }
 
@@ -165,5 +165,9 @@ public final class MockBudsDevice: BudsDeviceProtocol {
 
     public func queryBattery() {
         // Mock query preserves battery values
+    }
+
+    public func queryNoiseMode() {
+        onStateChange?()
     }
 }

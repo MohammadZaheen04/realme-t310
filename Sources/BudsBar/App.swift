@@ -7,9 +7,8 @@ struct BudsBarApp: App {
 
     var body: some Scene {
         // The app deliberately has no windows. The menu bar item is an NSStatusItem owned by
-        // the delegate rather than a MenuBarExtra: `MenuBarExtra(isInserted:)` kept the item
-        // on screen with the binding false, and this app's whole point is that it disappears
-        // along with the buds. `NSStatusItem.isVisible` does exactly what it says.
+        // the delegate rather than a MenuBarExtra. Optional automatic hiding uses
+        // NSStatusItem.isVisible; by default the controls remain accessible while offline.
         Settings { EmptyView() }
     }
 }
@@ -69,7 +68,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // `applicationDidFinishLaunching` has created the item.
         guard let statusItem else { return }
 
-        if buds.isAvailable {
+        let shouldShow = !UserDefaults.standard.bool(forKey: "hide_when_unavailable") || buds.isAvailable
+        statusItem.button?.toolTip = "\(buds.name) · \(buds.isConnected ? "Connected" : "Disconnected")"
+        statusItem.button?.setAccessibilityLabel("Earbud controls")
+        if shouldShow {
             // Showing is immediate; any pending hide was a bounce and is void.
             hideWorkItem?.cancel()
             hideWorkItem = nil
@@ -84,7 +86,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.hideWorkItem != nil else { return }
                 self.hideWorkItem = nil
-                guard !self.buds.isAvailable else { return }
+                guard !self.buds.isAvailable,
+                      UserDefaults.standard.bool(forKey: "hide_when_unavailable") else { return }
                 self.statusItem.isVisible = false
                 if self.popover.isShown { self.popover.performClose(nil) }
                 self.lastIconConnected = nil
@@ -108,6 +111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // The panel is rebuilt from live state each time it opens rather than showing
         // whatever it last rendered.
         buds.refreshConnectionState()
+        buds.queryNoiseMode()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
 

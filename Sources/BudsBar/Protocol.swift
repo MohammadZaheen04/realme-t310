@@ -20,6 +20,8 @@ public enum BudsProtocol {
     public static let opcodeBatteryReport: UInt16 = 0x0681
     /// Noise mode command acknowledgment opcode in OPOv1 standard (Category 0x04, Subcommand 0x84).
     public static let opcodeNoiseModeAck: UInt16 = 0x0484
+    /// Reply to the read-only noise-control query (wire bytes 0c 81).
+    public static let opcodeNoiseModeReport: UInt16 = 0x0c81
 
     public struct Frame {
         public var opcode: UInt16
@@ -113,6 +115,13 @@ public enum BudsProtocol {
                   sequence: nextSequence(), payload: [])
     }
 
+    /// Read the active mode, rather than waiting for an unsolicited change notification.
+    /// OPOv1 command 0x010c is little-endian on the wire; this codec stores opcodes big-endian.
+    public static func encodeNoiseModeQuery() -> [UInt8] {
+        makeFrame(0x00, 0x00, 0x0c, 0x01,
+                  sequence: nextSequence(), payload: [0x01, 0x01])
+    }
+
     private static var sequenceCounter: UInt8 = 0
 
     public static func nextSequence() -> UInt8 {
@@ -135,6 +144,13 @@ public enum BudsProtocol {
             guard buffer.count >= 2 else { break }
             let total = Int(buffer[1]) + 2
             guard total >= 9 else {
+                buffer.removeFirst()
+                continue
+            }
+            // Validate the header before waiting for a potentially corrupt outer length.
+            guard buffer.count >= 9 else { break }
+            let declaredPayload = Int(buffer[7]) | Int(buffer[8]) << 8
+            guard 9 + declaredPayload == total else {
                 buffer.removeFirst()
                 continue
             }
@@ -161,12 +177,24 @@ public enum BudsProtocol {
         if frame.opcode == opcodeBatteryReport {
             return interpretBatteryReport(frame.payload, raw: frame.raw)
         }
+        if frame.opcode == opcodeNoiseModeReport {
+            // Successful reply: status, setting type, setting ID, mode mask (one or two bytes).
+            guard frame.payload.count >= 3,
+                  Array(frame.payload.prefix(3)) == [0x00, 0x01, 0x01] else { return [] }
+            return interpretNoiseMode(Array(frame.payload.dropFirst(3)))
+        }
         guard frame.opcode == opcodeStatusReport else { return [] }
 
         let payload = frame.payload
         guard payload.count >= 2, let type = PayloadType(rawValue: payload[0]) else { return [] }
 
+        if type == .noiseMode {
+            guard payload.count >= 3, payload[1] == 1, payload[2] == noiseModeID else { return [] }
+            return interpretNoiseMode(Array(payload.dropFirst(3)))
+        }
+
         let count = Int(payload[1])
+        guard payload.count == 2 + count * 2 else { return [] }
         var pairs: [(UInt8, UInt8)] = []
         var index = 2
         for _ in 0..<count {
@@ -180,17 +208,11 @@ public enum BudsProtocol {
             return pairs.compactMap { id, value in
                 guard let slot = BatterySlot(rawValue: id) else { return nil }
                 let percent = Int(value & 0x7f)
+                guard percent <= 100 else { return nil }
                 return .battery(slot, percent == 0 ? nil : percent)
             }
 
         case .noiseMode:
-            guard count == 1 else { return [] }
-
-            for (id, value) in pairs where id == noiseModeID {
-                guard let mode = NoiseMode(wire: value) else { return [] }
-                guard mode == .noiseCancellation else { return [.noiseMode(mode)] }
-                return [.noiseMode(mode), .ancLevel(ANCLevel(wire: value))]
-            }
             return []
 
         case .placement:
@@ -203,33 +225,29 @@ public enum BudsProtocol {
         }
     }
 
+    private static func interpretNoiseMode(_ mask: [UInt8]) -> [Update] {
+        // Known realme values fit in the low byte. Ignore unknown high bits and combined modes.
+        guard mask.count == 1 || (mask.count == 2 && mask[1] == 0),
+              let value = mask.first, let mode = NoiseMode(wire: value) else { return [] }
+        guard mode == .noiseCancellation else { return [.noiseMode(mode)] }
+        return [.noiseMode(mode), .ancLevel(ANCLevel(wire: value))]
+    }
+
+    /// Captured payloads: status reports start with type 01; query replies with status 00.
+    /// Reject incomplete lists instead of applying a partial update or guessing a layout.
     public static func extractBatteryPairs(from payload: [UInt8]) -> [(UInt8, UInt8)] {
-        guard !payload.isEmpty else { return [] }
-        var pairs: [(UInt8, UInt8)] = []
-        if payload.count >= 2 {
-            let count = Int(payload[1])
-            if count > 0 && payload.count >= 2 + count * 2 {
-                var index = 2
-                for _ in 0..<count {
-                    pairs.append((payload[index], payload[index + 1]))
-                    index += 2
-                }
-            }
+        guard payload.count >= 2, payload[0] == 0x00 || payload[0] == 0x01 else { return [] }
+        let count = Int(payload[1])
+        guard count > 0, payload.count == 2 + count * 2 else { return [] }
+        return stride(from: 2, to: payload.count, by: 2).compactMap { index in
+            let id = payload[index], value = payload[index + 1]
+            guard BatterySlot(rawValue: id) != nil, value & 0x7f <= 100 else { return nil }
+            return (id, value)
         }
-        if pairs.isEmpty && payload.count >= 3 {
-            let count = Int(payload[0])
-            if count > 0 && count <= 4 && payload.count >= 1 + count * 2 {
-                var index = 1
-                for _ in 0..<count {
-                    pairs.append((payload[index], payload[index + 1]))
-                    index += 2
-                }
-            }
-        }
-        return pairs
     }
 
     public static func interpretBatteryReport(_ payload: [UInt8], raw: [UInt8] = []) -> [Update] {
+        guard payload.first == 0x00 else { return [] }
         let pairs = extractBatteryPairs(from: payload)
         return pairs.compactMap { id, value in
             guard let slot = BatterySlot(rawValue: id) else { return nil }

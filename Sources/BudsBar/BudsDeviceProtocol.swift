@@ -143,12 +143,12 @@ public struct PlacementState: Equatable, Codable {
 public struct DeviceInfoState: Equatable, Codable {
     public var modelName: String = "realme Buds"
     public var bluetoothAddress: String = "00:00:00:00:00:00"
-    public var firmwareVersion: String = "v1.0"
+    public var firmwareVersion: String = "Not reported"
 
     public init(
         modelName: String = "realme Buds",
         bluetoothAddress: String = "00:00:00:00:00:00",
-        firmwareVersion: String = "v1.0"
+        firmwareVersion: String = "Not reported"
     ) {
         self.modelName = modelName
         self.bluetoothAddress = bluetoothAddress
@@ -178,6 +178,7 @@ public protocol BudsDeviceProtocol: AnyObject, Observable {
     var isAvailable: Bool { get }
     var isControlChannelOpen: Bool { get }
     var isBusy: Bool { get }
+    var isChangingNoiseMode: Bool { get }
     var lastError: String? { get set }
 
     var battery: BatteryState { get set }
@@ -194,11 +195,11 @@ public protocol BudsDeviceProtocol: AnyObject, Observable {
     func connect()
     func disconnect()
     func rename(to newName: String)
-    func forgetDevice()
     func selectDevice(address: String)
     func scanForDevices()
     func set(mode: NoiseMode)
     func set(ancLevel: ANCLevel)
     func refreshConnectionState()
     func queryBattery()
+    func queryNoiseMode()
 }

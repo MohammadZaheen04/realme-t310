@@ -1,27 +1,47 @@
 # Realme TWS Mac Controller
 
-A fork of [aniket-2308/Realme-TWS-Mac-Controller](https://github.com/aniket-2308/Realme-TWS-Mac-Controller).
+A macOS menu bar controller for paired realme / OPPO / OnePlus earbuds that expose the
+`oppointeraction` RFCOMM service. Fork of
+[aniket-2308/Realme-TWS-Mac-Controller](https://github.com/aniket-2308/Realme-TWS-Mac-Controller).
 
-A macOS menu bar app for **realme / OPPO / OnePlus earbuds** that speak the OPOv1 control
-protocol. Shows per-earbud and case battery, switches between ANC / Off / Transparency with
-the three ANC strengths, and connects or disconnects the buds — none of which macOS exposes
-on its own.
+The noise-mode mapping was captured on **realme Buds T500 Pro**. Battery reply fixtures also
+cover **T310** traffic. A matching brand name helps discovery; it does **not** establish that
+all commands work on that model. Controls require the vendor service, and other models or
+firmware may reject settings or use different mode values.
 
-Developed against realme Buds T500 Pro. The buds are found by looking for the paired device
-that advertises the control service, so no address is baked into the source and any earbuds
-speaking this protocol should work; the mode *values*, though, were confirmed on the T500
-Pro only and other models may number them differently (see [The protocol](#the-protocol)).
+## Supported controls
 
-There is no macOS realme Link. To a Mac these are a plain A2DP/HFP headset: noise control
-can only be changed by touching an earbud, and the system reports a single battery figure
-instead of three. This app talks to the earbuds' vendor control protocol directly.
+- ANC, Off, and Transparency.
+- Light, Medium, Strong, and Adaptive ANC (subject to device support).
+- Left, right, and case battery readings; explicit charging flags and placement reports.
+- Connect/disconnect, automatic reconnect, manual battery refresh, and paired-device selection.
+- A local display name saved separately for each device.
+- Bluetooth Settings shortcut for pairing, system renaming, and unpairing.
+- Optional hiding when earbuds are unavailable. The menu bar item stays accessible by default.
+- An isolated simulation mode for trying the UI without a Bluetooth connection.
 
-(The code, binary, and bundle identifier keep the original internal name **BudsBar** — the
-identifier is fixed so the granted Bluetooth permission survives rebuilds.)
+A command is shown as pending until the earbuds report the requested mode. A successful
+write or ACK alone does not change the displayed selection. Rejection and confirmation
+timeouts are shown in the panel. External mode changes also update the panel.
 
-State is read back from the earbuds rather than assumed, so the panel and realme Link on a
-phone agree with each other. Change the mode on the phone and the app follows within about
-a second; change it in the app and the phone follows.
+The current mode is read on connection, when opening the panel, and after a mode change.
+If the control channel receives no complete frame for 20 seconds despite polling, the app
+closes it, clears stale readings, and retries discovery.
+
+Its button has a solid highlight and checkmark, with the reported mode and ANC level
+shown above the controls. The refresh button beside that status requests another reading.
+If no usable status has arrived, the panel explicitly says it is waiting for the earbuds.
+
+A dash means the device did not report a usable battery level. In captured traffic, zero
+means unknown/asleep; missing slots preserve their latest reading within the current
+connection. An explicit unknown case report clears the old case reading. Values are not
+restored from a previous connection or copied from one aggregate percentage into both buds.
+Charging is never inferred from packet order, and placement comes from placement reports.
+
+**EQ, touch gestures, game mode, find-my-buds, multipoint configuration, firmware updates,
+and transparency strength are not implemented.** They need device-specific captures and
+verification before becoming controls. The app does not query firmware version or unpair
+devices; use Bluetooth Settings to forget a device.
 
 ## Install
 
@@ -34,290 +54,184 @@ Or paste this into Terminal — it downloads the latest release, installs it int
 curl -fsSL https://raw.githubusercontent.com/MohammadZaheen04/realme-t310/main/install.sh | sh
 ```
 
-The build is ad-hoc signed, not notarised. The script clears the quarantine flag for you;
+The build is ad-hoc signed, not notarised. The script validates the downloaded bundle and signature before replacing an existing install,
+and restores the previous app if replacement or launch fails. It clears the quarantine flag for you;
 if you download the zip by hand instead, macOS will refuse to open it until you run:
 
 ```sh
 xattr -dr com.apple.quarantine "/Applications/Realme TWS Mac Controller.app"
 ```
 
-The download needs no toolchain — the [requirements](#requirements) below apply to building
+The download needs no toolchain — the [build requirements](#build-and-run) below apply to building
 from source.
 
-## Requirements
+## Build and run
 
-- macOS 26 or later (uses the Liquid Glass APIs)
-- Swift 6.2+ toolchain — Command Line Tools are enough to compile
-- An installed `Xcode.app`, for one file only: the SwiftUI macro plugin. It does **not**
-  need to be selected with `xcode-select`. See [Building](#building).
-- Earbuds already paired with the Mac and advertising the `oppointeraction` service
-
-## Building
+Requires macOS 26+ and Swift 6.2+. Some Command Line Tools installations lack the SwiftUI
+macro plugin; the package can locate it in an installed `/Applications/Xcode*.app` when needed.
+The current Command Line Tools on the development Mac compile the app without Xcode.
 
 ```sh
-./build.sh            # release; pass `debug` for a debug build
+bash build.sh              # release; pass debug for a debug build
 open "Realme TWS Mac Controller.app"
 ```
 
-Run the binary directly to see its log on stderr:
+The script creates and ad-hoc signs the app in the project directory. It does not replace
+a copy already installed in `/Applications`. The bundle identifier stays fixed to preserve
+Bluetooth permission across rebuilds, although macOS may ask again after re-signing.
 
-```sh
-"./Realme TWS Mac Controller.app/Contents/MacOS/BudsBar"
-```
+Earbuds must already be paired with macOS. Open the case or wear the buds, then choose
+**Connect**. The device menu offers **Switch Device** and **Refresh Paired Devices**.
+A selected device is remembered; selecting it does not disconnect another device's audio.
+**Rename in This App** changes only this controller's display name.
 
-Environment variables, all optional:
+Environment variables:
 
 | Variable | Effect |
 |---|---|
-| `BUDSBAR_TRACE=1` | Hex-dump every frame received. Off by default — the buds push status every few seconds. |
-| `BUDSBAR_TEST=1` | Command every mode and ANC level in turn and log what the buds report back. |
-| `BUDSBAR_ADDRESS=aa-bb-…` | Force a specific device instead of auto-discovering, for when several paired devices speak the protocol. |
+| `BUDSBAR_TRACE=1` | Log received/sent protocol frames. |
+| `BUDSBAR_TEST=1` | Opt into a live mode cycle. Changes ANC strengths, Transparency, then Off. |
+| `BUDSBAR_ADDRESS=aa-bb-…` | Force a device address at discovery/startup. |
+| `BUDSBAR_MOCK=1` | Start with sample data; no live Bluetooth monitoring. |
 
-`build.sh` compiles with SwiftPM, assembles the `.app` bundle, and ad-hoc signs it. The
-bundle identifier is fixed across rebuilds so the granted Bluetooth permission survives,
-though re-signing may prompt once more.
+Simulation can also be selected in the device menu. Switching to it stops live polling,
+notifications, and the control channel without intentionally disconnecting the audio link.
+Switching back resumes live monitoring. An already-started OS connection request cannot be
+cancelled, but its late completion is ignored after switching sessions.
 
-### Why Xcode is needed to build
+## Verification
 
-SwiftUI's `@State` and `@Bindable` are macros, and the Command Line Tools ship the SwiftUI
-framework *without* its macro plugin — so every property wrapper fails to compile. The
-manifest locates `libSwiftUIMacros.dylib` inside any `/Applications/Xcode*.app` and passes
-it to the compiler. The plugin loads into the CLT compiler even when that Xcode's own
-toolchain is too old to run on the current OS. Declaring it in `Package.swift` rather than
-only in `build.sh` keeps SourceKit — and therefore editor diagnostics — working too.
+Run the hardware-free regression suite with Command Line Tools and Python 3; XCTest is not required:
 
-## Layout
-
-```
-Package.swift                      SwiftPM manifest; also locates the SwiftUI macro plugin
-build.sh                           build → .app bundle → ad-hoc codesign
-Resources/Info.plist               LSUIElement, NSBluetoothAlwaysUsageDescription
-Sources/BudsBar/
-  App.swift                        NSStatusItem menu bar item and popover host
-  BudsDeviceProtocol.swift         Universal controller protocol & observable models
-  MockBudsDevice.swift             Fully interactive mock device for testing with fake data
-  BudsManager.swift                Unified manager for real & mock device switching
-  StandardBluetoothBatteryReader.swift Standard Bluetooth Battery Service (UUID 0x180F) reader
-  Buds.swift                       IOBluetooth transport and live device implementation
-  Protocol.swift                   OPOv1 frame encoding/decoding with marked TODOs for proprietary commands
-  PanelView.swift                  The enhanced popover UI with collapsible cards
-Tools/sniff.swift                  Read-only RFCOMM logger for sniffing commands
+```sh
+bash Tools/test.sh
 ```
 
-`Info.plist` needs `NSBluetoothAlwaysUsageDescription`; without it the Bluetooth
-permission prompt never appears and RFCOMM fails silently. `LSUIElement` keeps the app out
-of the Dock.
+The suite covers captured traffic, every split point in a frame, coalesced frames, corrupt
+headers, invalid/truncated reports, all noise-mode encoders, explicit charging flags,
+missing battery slots, unknown case readings, immediate state notifications, ACK matching,
+rejection, disconnected controls, mock connection transitions, local mock naming, and
+simulation isolation, channel response timeouts, and write-completion isolation. Installer
+checks use temporary directories and simulated download/validation commands to exercise
+replacement and rollback failures. The suite does not page or command physical earbuds.
 
-## The protocol
+Preview the actual SwiftUI panel using sample data:
 
-The buds expose several RFCOMM services over Bluetooth Classic. The one that matters is
-`oppointeraction`, SDP UUID `0000079A-D102-11E1-9B23-00025B00A5A5` — **OPOv1**, the control
-protocol shared across BBK Electronics brands (OPPO, OnePlus, realme). The app resolves the
-channel by UUID at runtime rather than hardcoding a number, so a firmware renumber can't
-silently point it at a different service.
-
-### Frame format
-
-```
-aa  <len>  00 00  <cat>  <sub>  <seq>  <payload len: u16le>  <payload…>
+```sh
+bash Tools/preview.sh
+bash Tools/preview.sh --snapshots  # .build/ui-review/*.png
 ```
 
-`len` counts every byte after itself, so a frame is `len + 2` bytes. There is **no
-checksum** — the length fields account for the payload exactly. A reply echoes the request's
-`seq` and sets the high bit on `sub` (`0x04` → `0x84`). Payload byte 0 of a reply is a
-status: `00` accepted, `01` rejected.
+The preview renders the connected panel in light/dark appearances and the disconnected
+state. Its menu actions are functional; keep simulation selected for a hardware-free review.
 
-### Commands used
+For physical validation, launch the built app and check:
 
-| Purpose | Frame |
-|---|---|
-| Hello | `aa 07 00 00 00 01 <seq> 00 00` |
-| Off | `aa 0a 00 00 04 04 <seq> 03 00 01 01 01` |
-| Transparency | `aa 0a 00 00 04 04 <seq> 03 00 01 01 02` |
-| ANC, Mild | `aa 0a 00 00 04 04 <seq> 03 00 01 01 04` |
-| ANC, Max | `aa 0a 00 00 04 04 <seq> 03 00 01 01 08` |
-| ANC, Moderate | `aa 0a 00 00 04 04 <seq> 03 00 01 01 10` |
+1. Connection, disconnection, case closing/reopening, and reconnect.
+2. Each noise mode and ANC strength; compare the audible result and realme Link.
+3. A phone-side mode change appearing in this app.
+4. Battery and charging with either bud docked, both docked, and the case asleep.
+5. Switching between two paired supported devices without carrying old state across.
+6. A busy control channel, unavailable device, or unsupported setting producing useful feedback.
 
-**The ANC and Off values are the reverse of the published OnePlus mapping.** On the T500
-Pro `0x01` is Off. Taking the documented mapping at face value produced an app where those
-two buttons did each other's job.
+`BUDSBAR_TEST=1` is an optional live test, not an automated pass/fail suite. It waits for
+pending commands to finish or time out before advancing, logs reports, and ends at Off.
+It cannot establish that a protocol mapping is correct for an untested model by itself.
 
-**There is no single "ANC" value — the strength is the mode byte.** realme Link's four
-noise-cancellation sub-modes each get their own value, and they are not in strength order:
+## Protocol notes
 
-| Value | Mode |
+Control service UUID: `0000079A-D102-11E1-9B23-00025B00A5A5` (`oppointeraction`).
+The RFCOMM channel is resolved from SDP; it is not hardcoded.
+
+```text
+aa <len> 00 00 <category> <subcommand> <sequence> <payload length: u16le> <payload…>
+```
+
+`len` counts bytes after itself, so the total is `len + 2`. There is no trailing checksum.
+An ACK echoes the sequence and sets the high bit on the subcommand. Its first payload
+byte is the status (`00` accepted; a nonzero value is rejection).
+
+| Command | Category / subcommand | Payload |
+|---|---|---|
+| Hello | `00 01` | empty |
+| Battery query | `06 01` | empty |
+| Noise mode query | `0c 01` | `01 01` |
+| Set noise control | `04 04` | `01 01 <mode>` |
+
+Captured noise values:
+
+| Byte | Mode |
 |---|---|
 | `01` | Off |
 | `02` | Transparency |
-| `04` | ANC, Mild |
-| `08` | ANC, Max |
-| `10` | ANC, Moderate |
-| `20` | ANC, Smart |
+| `04` | ANC Light / Mild |
+| `08` | ANC Strong / Max |
+| `10` | ANC Medium / Moderate |
+| `20` | ANC Adaptive / Smart |
 
-Confirmed by running `Tools/sniff.swift` while tapping each level on the phone, with
-single-tap runs for Mild and Max on their own to break the ambiguity — a multi-tap trace is
-hard to read, because the buds also announce their *current* mode when the phone's app
-opens, so the first event in a run belongs to the state before it, not to the first tap.
+ANC strength is the mode byte, not a separate setting. These values differ from some
+published OnePlus mappings. Adaptive's effective-level echo (`03` block with count `4`
+but one pair) is ignored so it does not overwrite the selected Adaptive mode.
 
-This is also why the earlier reading of `0x08` as "a second ANC variant (adaptive)" was
-wrong, and why the ANC button used to command `0x04`: it was pinning the buds to Mild every
-time. Smart (`0x20`) is decoded as ANC but deliberately has no level in this app; while it
-is active the buds emit a second `03` block — count `4`, one pair — carrying the level Smart
-has settled on, which the app ignores so the panel cannot show a level the phone is not.
+Unsolicited `04 02` status payloads are `<type> <count> <id> <value> …`:
 
-### Notifications
-
-The buds push status on category `04`, subcommand `02`, unprompted. The payload is a tagged
-list — `<type> <count>` then `count` (id, value) pairs:
-
-| Type | Meaning |
+| Type | Interpretation |
 |---|---|
-| `01` | Battery: id 1 = left, 2 = right, 3 = case, values in percent |
-| `02` | Some other setting. Moves when the mode changes but is **not** the mode. Not decoded. |
-| `03` | Noise mode: id 1, value as in the table above. Count is always 1 — a `03` block with count 4 is Smart reporting the level it picked, not a mode change. |
+| `01` | Battery slots: 1 left, 2 right, 3 case; low 7 bits percentage, high bit charging. |
+| `02` | Placement: 1 left, 2 right; `00` in case, `03` in use. Unknown values ignored. |
+| `03` | Noise mode: one pair, ID `01`, value from the table above. |
 
-Three traps worth knowing, all of which cost real debugging time here:
+Read-only mode queries use OPOv1 command `0x010c` (wire bytes `0c 01`); replies use
+`0c 81` and payload `00 01 01 <mode>`, optionally followed by a zero high byte.
+Two-byte noise notifications are accepted with the same zero high byte. Rejected replies,
+hold-cycle settings, effective Adaptive levels, and unknown masks do not change selection.
+This read format is documented in [QuickBuds' protocol research](https://github.com/MageshwarSV/QuickBuds/blob/main/docs/PROTOCOL.md#5-anc-noise-control);
+it still needs physical validation on each target model.
 
-- The mode lives in the **`03`** block, not `02`. The `02` block also moves when the mode
-  changes, which makes it look like the mode until you command a value and watch which
-  field actually follows.
-- Rejection error codes are **not** a signal about your payload. The same bytes return
-  different codes depending on position in a run of requests, so they cannot be used to
-  hill-climb toward a correct payload shape.
-- Do not trust another device's value mapping. The frame *format* carried over from the
-  OnePlus documentation intact, but the ANC and Off values did not.
+Captured battery-query replies use opcode `06 81` and payload
+`00 <count> <id> <value> …`. Incomplete lists, rejected replies, unknown slots, and
+percentages above 100 are ignored. Absent slots are distinct from explicit unknown values.
 
-## Capturing the Bluetooth Protocol from the realme Link App
+## Capturing additional features
 
-This project puts all proprietary realme commands behind `BudsProtocol` and `BudsDeviceProtocol`. While ANC and Noise Mode commands are implemented and verified, other commands (Equalizer presets, custom 5-band EQ, touch gestures, low-latency mode, and find my buds) have clearly marked `// TODO: Paste captured packet bytes here` sections in [Protocol.swift](Sources/BudsBar/Protocol.swift).
+Before implementing a new command, capture that exact feature on the target model:
 
-Here is how to capture the exact packet bytes from the official realme Link mobile app:
+1. Enable Android's Bluetooth HCI snoop log in Developer Options.
+2. Connect the buds in realme Link and perform one action at a time, recording timestamps.
+3. Export the log (for example through `adb bugreport`) and inspect RFCOMM traffic in Wireshark.
+4. Match requests, ACKs, and subsequent status reports; verify both enabling and disabling.
+5. Add packet fixtures and model-specific support before exposing a new UI control.
 
-### Method 1: Android Bluetooth HCI Snoop Log (Recommended)
+`Tools/sniff.swift` is a separate read-only RFCOMM logger. On multipoint devices it can
+observe notifications while the phone changes settings; it does not intercept the phone's
+outgoing connection. Quit this controller before using it. Resolve the correct service
+channel for your model rather than assuming it is always 15.
 
-This is the most reliable way to capture raw packet exchanges between the realme Link app and your earbuds.
+Never send speculative commands to the `BESOTA` firmware-update service. The supplied
+sniffer refuses channel 13, which is that service on the originally tested hardware.
 
-1. **Enable Developer Options on Android**:
-   - Go to **Settings** → **About Phone** → tap **Build Number** 7 times.
-2. **Enable Bluetooth HCI Snoop Logging**:
-   - Go to **Settings** → **System** → **Developer Options**.
-   - Toggle **Enable Bluetooth HCI snoop log** (choose "Full" if prompted).
-   - Toggle Bluetooth off and on again to start fresh logging.
-3. **Capture Specific Actions**:
-   - Open the **realme Link** app and connect your earbuds.
-   - Perform the action you want to decode **one at a time**, waiting 3 seconds between actions:
-     - Change Noise Mode to ANC, Off, Transparency.
-     - Move the Noise Level slider (Mild / Moderate / Max / Smart).
-     - Switch EQ Presets: Balanced, Bass Boost, Vocal, Treble.
-     - Adjust Custom 5-Band EQ sliders.
-     - Toggle Game Mode (Low Latency).
-     - Toggle In-Ear Detection.
-     - Toggle Dual-Device Connection.
-     - Reconfigure touch gestures (tap, double-tap, long-press).
-     - Tap "Find my earphones" (Ring Left / Ring Right).
-   - Note the timestamp of each action.
-4. **Extract the Log File**:
-   - Connect your Android phone to your computer via USB (with USB Debugging enabled).
-   - Pull the snoop log using `adb`:
-     ```sh
-     adb bugreport bugreport.zip
-     # Or pull directly from common paths:
-     adb pull /sdcard/btsnoop_hci.log .
-     # On newer Android versions:
-     adb pull /data/misc/bluetooth/logs/btsnoop_hci.log .
-     ```
-5. **Inspect in Wireshark**:
-   - Open `btsnoop_hci.log` in **Wireshark**.
-   - Apply filter: `btrfcomm` or `btl2cap`.
-   - Look for RFCOMM frames starting with `aa` (the OPOv1 sync byte).
-   - Identify outbound frames from the phone to the earbuds.
+## Source layout
 
----
-
-### Method 2: macOS Real-Time Sniffer (`Tools/sniff.swift`)
-
-If your earbuds support dual-device connection (multipoint):
-1. Connect the earbuds to both your Mac and your phone.
-2. Quit the BudsBar app (macOS allows only one active RFCOMM connection per channel per process):
-   ```sh
-   killall BudsBar 2>/dev/null || true
-   ```
-3. Run the sniffer tool on RFCOMM channel 15:
-   ```sh
-   swift Tools/sniff.swift 15
-   ```
-4. Now open **realme Link** on your phone and tap the control you wish to sniff.
-5. In your Mac terminal, you will see real-time hex logs of incoming and outgoing frames:
-   ```
-   [   4.120] ch15 oppointeraction: aa 0a 00 00 04 04 2c 03 00 01 01 08
-   ```
-
-> [!WARNING]
-> The buds advertise a `BESOTA` service on channel 13. That is the Bestechnic firmware OTA endpoint; malformed writes there can brick the earbuds. `Tools/sniff.swift` explicitly refuses channel 13. Never send test packets to channel 13.
-
----
-
-### Understanding the OPOv1 Frame Structure
-
-Frames use the standard OPOv1 format:
-```
-aa <len> <b2> <b3> <opcode:u16be> <seq> <payloadLen:u16le> <payload...>
-```
-- `aa`: Sync byte.
-- `len`: Total bytes after `len`.
-- `opcode`: 2 bytes in big-endian (e.g. `04 04` for set status/noise mode, `06 01` for battery query).
-- `seq`: Monotonically increasing sequence number.
-- `payloadLen`: 2 bytes in little-endian.
-- `payload`: Tagged list `<type> <count> <id> <value> ...`.
-
----
-
-### Pasting Bytes into `Protocol.swift`
-
-In `Sources/BudsBar/Protocol.swift`, locate the corresponding function:
-- `encodeSetTransparencyLevel(_:)`
-- `encodeSetEQ(preset:customBands:)`
-- `encodeSetLowLatency(_:)`
-- `encodeSetEarDetection(_:)`
-- `encodeSetDualConnection(_:)`
-- `encodeSetGesture(earbud:gesture:action:)`
-- `encodeRingBud(side:ring:)`
-
-Replace the opcode, category, and payload bytes in `makeFrame(...)` with the exact sequence identified in your packet capture.
-
-## Verifying changes
-
-`Protocol.swift` carries a `selfCheck()` that replays real captured frames — battery, each
-mode, a coalesced pair, a frame split across two reads, and leading garbage — and runs
-automatically at launch in debug builds:
-
-```sh
-./build.sh debug && "./Realme TWS Mac Controller.app/Contents/MacOS/BudsBar"
-# BudsProtocol.selfCheck passed
+```text
+Sources/BudsBar/
+  App.swift                 Menu bar item and popover lifecycle
+  BudsDeviceProtocol.swift  Shared device interface and state models
+  Buds.swift                Live transport, discovery, and reported state
+  Protocol.swift            Frame codec and captured-traffic self-check
+  PendingNoiseCommand.swift Command confirmation / rejection matching
+  BudsManager.swift         Live/simulation selection and state forwarding
+  MockBudsDevice.swift      Simulated controls
+  PanelView.swift           SwiftUI panel
+Tests/BudsBarTests/main.swift Hardware-free regression runner
+Tools/test.sh               Compile and run regressions
+Tools/preview.swift         Standalone UI review
+Tools/sniff.swift           Read-only protocol logger
 ```
 
-To exercise the radio end to end, `BUDSBAR_TEST=1` commands every ANC level and every mode
-in turn and logs what the buds report back. The buds echo the state they actually reached,
-so a `LEVEL reported` line matching the command above it is a real confirmation, not just a
-successful write:
+## Credits and license
 
-```sh
-BUDSBAR_TEST=1 "./Realme TWS Mac Controller.app/Contents/MacOS/BudsBar"
-# TEST commanding ANC Mild, value 4
-# LEVEL reported Mild
-```
+Protocol research: [Cracking OPOv1](https://aasheesh.vercel.app/blog/oneplus-buds) and
+[AasheeshLikePanner/cracked-oneplus-buds](https://github.com/AasheeshLikePanner/cracked-oneplus-buds).
+The realme notification mapping was captured separately against the T500 Pro.
 
-It leaves the buds switched Off when it finishes.
-
-## Credits
-
-The OPOv1 command layout came from
-[Cracking OPOv1](https://aasheesh.vercel.app/blog/oneplus-buds) and
-[AasheeshLikePanner/cracked-oneplus-buds](https://github.com/AasheeshLikePanner/cracked-oneplus-buds),
-which document the protocol for OnePlus Buds over BLE. The frame format carries over intact
-to realme hardware on RFCOMM; the notification payload types here were decoded against the
-T500 Pro directly.
-
-## License
-
-MIT — see [LICENSE](LICENSE). Fork of [aniket-2308/Realme-TWS-Mac-Controller](https://github.com/aniket-2308/Realme-TWS-Mac-Controller) by Mohammad Zaheen. Not affiliated with realme, OPPO, OnePlus, or BBK Electronics.
+MIT — see [LICENSE](LICENSE). Not affiliated with realme, OPPO, OnePlus, or BBK Electronics.

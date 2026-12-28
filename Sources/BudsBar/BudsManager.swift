@@ -14,6 +14,8 @@ final class BudsManager: BudsDeviceProtocol {
 
     var useMockDevice: Bool {
         didSet {
+            guard useMockDevice != oldValue else { return }
+            if useMockDevice { realBuds.shutdown() } else { realBuds.start() }
             UserDefaults.standard.set(useMockDevice, forKey: "budsbar_use_mock_device")
             syncWithActiveDevice()
             onStateChange?()
@@ -32,6 +34,7 @@ final class BudsManager: BudsDeviceProtocol {
     var isAvailable: Bool = false
     var isControlChannelOpen: Bool = false
     var isBusy: Bool = false
+    var isChangingNoiseMode: Bool = false
     var lastError: String?
 
     var battery: BatteryState = BatteryState()
@@ -44,14 +47,14 @@ final class BudsManager: BudsDeviceProtocol {
 
     var onStateChange: (() -> Void)?
 
-    init() {
-        self.realBuds = Buds()
-        self.mockBuds = MockBudsDevice()
-
+    init(useMockDevice override: Bool? = nil) {
         let envForcedMock = ProcessInfo.processInfo.environment["BUDSBAR_MOCK"] != nil
         let savedMock = UserDefaults.standard.object(forKey: "budsbar_use_mock_device") as? Bool
         // Default to real hardware; make mock opt-in via setting or environment variable.
-        self.useMockDevice = envForcedMock || (savedMock ?? false)
+        let useMock = override ?? (envForcedMock || (savedMock ?? false))
+        self.useMockDevice = useMock
+        self.realBuds = Buds(forTesting: useMock)
+        self.mockBuds = MockBudsDevice()
 
         // Hook up state callbacks from both backends
         self.realBuds.onStateChange = { [weak self] in
@@ -77,6 +80,7 @@ final class BudsManager: BudsDeviceProtocol {
         self.isAvailable = dev.isAvailable
         self.isControlChannelOpen = dev.isControlChannelOpen
         self.isBusy = dev.isBusy
+        self.isChangingNoiseMode = dev.isChangingNoiseMode
         self.lastError = dev.lastError
 
         self.battery = dev.battery
@@ -102,11 +106,6 @@ final class BudsManager: BudsDeviceProtocol {
 
     func rename(to newName: String) {
         activeDevice.rename(to: newName)
-        syncWithActiveDevice()
-    }
-
-    func forgetDevice() {
-        activeDevice.forgetDevice()
         syncWithActiveDevice()
     }
 
@@ -141,6 +140,11 @@ final class BudsManager: BudsDeviceProtocol {
 
     func queryBattery() {
         activeDevice.queryBattery()
+        syncWithActiveDevice()
+    }
+
+    func queryNoiseMode() {
+        activeDevice.queryNoiseMode()
         syncWithActiveDevice()
     }
 

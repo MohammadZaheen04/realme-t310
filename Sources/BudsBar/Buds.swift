@@ -35,12 +35,20 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
     var battery = BatteryState()
     var placement = PlacementState()
     var mode: NoiseMode?
-    /// How hard noise cancellation is working. nil while the buds are on Smart, which this
-    /// app does not model, or before the first report has arrived.
+    /// Last reported ANC strength; nil until the first ANC report.
     var ancLevel: ANCLevel?
     var deviceInfo: DeviceInfoState = DeviceInfoState()
     /// Set while a connect/disconnect is in flight so the toggle can't be double-fired.
     var isBusy = false
+    var isChangingNoiseMode: Bool { pendingNoiseCommand != nil }
+    private(set) var pendingNoiseCommand: PendingNoiseCommand?
+    private var commandTimeout: DispatchWorkItem?
+    private var sessionID = UUID()
+    private var channelAttemptID = UUID()
+    private var isRunning = false
+    private var connectObserver: IOBluetoothUserNotification?
+    private var selectedAddress: String? = UserDefaults.standard.string(forKey: "selectedBudsAddress")
+
     var lastError: String?
 
     /// Set when the power toggle was used to switch the buds off.
@@ -100,6 +108,12 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
     private var disconnectObserver: IOBluetoothUserNotification?
     /// True while `openControlChannel` has work in flight. See the note there.
     private var isOpening = false
+    private var awaitingSDP = false
+    private var sdpQueries: [UUID: SDPQueryDelegate] = [:]
+    private var controlRetry = ControlChannelRetry()
+    private var channelHealth = ControlChannelHealth()
+    private var nextWriteID: UInt = 0
+    private var pendingWrites: [UInt: PendingBluetoothWrite] = [:]
 
     /// Until when the link is taken as up on the strength of a positive event, whatever the
     /// `isConnected()` query says. The query lags several seconds behind an openConnection
@@ -137,7 +151,23 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
     init(forTesting: Bool = false) {
         super.init()
         guard !forTesting else { return }
-        if let initial = Self.discoverDevice() {
+        start()
+    }
+
+    func start() {
+        guard !isRunning else { return }
+        isRunning = true
+        controlRetry = ControlChannelRetry()
+        sessionID = UUID()
+        hasReadDisplayName = false
+        battery = BatteryState()
+        placement = PlacementState()
+        mode = nil
+        ancLevel = nil
+        name = Self.fallbackName
+        device = nil
+        deviceInfo = DeviceInfoState()
+        if let initial = preferredDevice() {
             device = initial
             deviceInfo.bluetoothAddress = initial.addressString ?? ""
             deviceInfo.modelName = initial.nameOrAddress ?? Self.fallbackName
@@ -145,7 +175,7 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
         syncName()
 
         // Fires for *any* device connecting; we filter to ours or auto-switch to supported.
-        IOBluetoothDevice.register(
+        connectObserver = IOBluetoothDevice.register(
             forConnectNotifications: self,
             selector: #selector(deviceDidConnect(_:device:)))
 
@@ -162,6 +192,7 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
             self.ticks += 1
             if self.isControlChannelOpen && self.ticks % 3 == 0 {
                 self.queryBattery()
+                if self.mode == nil { self.queryNoiseMode() }
             }
             if self.ticks % Self.ticksPerConnectAttempt == 0 { self.attemptAutoConnect() }
         }
@@ -180,16 +211,22 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
     private static let ticksPerConnectAttempt = 10
 
     private func attemptAutoConnect() {
-        // Pairing or device switching can happen while we are running.
-        if let bestDevice = Self.discoverDevice(), bestDevice.addressString != device?.addressString {
-            if device == nil || !(device?.isConnected() ?? false) {
-                switchDevice(to: bestDevice)
-            }
-        } else if device == nil, let bestDevice = Self.discoverDevice() {
+        guard isRunning, !isBusy, !isSwitchedOff else { return }
+        if let bestDevice = preferredDevice(), bestDevice.addressString != device?.addressString,
+           device == nil || !isConnected {
             switchDevice(to: bestDevice)
         }
-        guard !isConnected, !isSwitchedOff, !isBusy else { return }
+        guard !isConnected else { return }
         connect(auto: true)
+    }
+
+    private func preferredDevice() -> IOBluetoothDevice? {
+        if ProcessInfo.processInfo.environment["BUDSBAR_ADDRESS"] != nil { return Self.discoverDevice() }
+        if let selectedAddress,
+           let selected = Self.pairedCandidateDevices().first(where: { $0.addressString == selectedAddress }) {
+            return selected
+        }
+        return Self.discoverDevice()
     }
 
     /// Checks if a device is a candidate earbud based on SDP services or vendor name heuristics.
@@ -206,7 +243,7 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
             }
         }
         let name = (device.nameOrAddress ?? "").lowercased()
-        let keywords = ["realme", "oppo", "oneplus", "enco", "buds"]
+        let keywords = ["realme", "oppo", "oneplus", "enco"]
         return keywords.contains { name.contains($0) }
     }
 
@@ -257,6 +294,16 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
     /// Called at app termination. Releasing the RFCOMM channel matters: macOS grants one
     /// per device, and a channel left to the OS reaper can refuse the next launch its open.
     func shutdown() {
+        isRunning = false
+        controlRetry = ControlChannelRetry()
+        sessionID = UUID()
+        isBusy = false
+        isAutoConnecting = false
+        connectObserver?.unregister()
+        connectObserver = nil
+        lastFrameAt = .distantPast
+        linkAssertedUntil = .distantPast
+        isConnected = false
         pollTimer?.invalidate()
         pollTimer = nil
         testTimer?.invalidate()
@@ -271,7 +318,8 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
     }
 
     func connect(auto: Bool) {
-        guard !isBusy, let device else { return }
+        guard isRunning, !isBusy, let device else { return }
+        let session = sessionID
         isAutoConnecting = auto
         // Intent is cleared straight away — the user asked for on, so the auto-connect poll
         // must be free to keep retrying. What holds the menu bar item in place across the
@@ -279,12 +327,17 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
         isSwitchedOff = false
         isBusy = true
         // Background retries neither surface errors nor erase one the user is reading.
-        if !auto { lastError = nil }
+        if !auto {
+            controlRetry = ControlChannelRetry()
+            lastError = nil
+        }
         onStateChange?()
         // openConnection blocks until the baseband link is up or times out.
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = device.openConnection()
+            let result = device.isConnected() ? kIOReturnSuccess
+                : device.openConnection(nil, withPageTimeout: 0, authenticationRequired: true)
             DispatchQueue.main.async {
+                guard self.isRunning, self.sessionID == session else { return }
                 self.isBusy = false
                 self.isAutoConnecting = false
                 if result == kIOReturnSuccess { self.assertLinkUp() }
@@ -309,6 +362,8 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
 
     func disconnect() {
         guard !isBusy, let device else { return }
+        let session = sessionID
+        lastError = nil
         // The user asked for down — an earlier up-assertion must not outvote them while
         // closeConnection completes.
         linkAssertedUntil = .distantPast
@@ -318,12 +373,13 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
         // Whatever arrived before this moment no longer counts as evidence of a live link.
         lastFrameAt = .distantPast
         didFailUserConnect = false
-        onStateChange?()
         isBusy = true
+        onStateChange?()
         closeControlChannel()
         DispatchQueue.global(qos: .userInitiated).async {
             let result = device.closeConnection()
             DispatchQueue.main.async {
+                guard self.isRunning, self.sessionID == session else { return }
                 self.isBusy = false
                 if result != kIOReturnSuccess { self.lastError = Self.describe(result) }
                 self.refreshConnectionState()
@@ -344,49 +400,29 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
     }
 
     @objc private func deviceDidConnect(_ notification: IOBluetoothUserNotification, device connected: IOBluetoothDevice) {
-        if connected.addressString == device?.addressString {
-            // Re-register per connection; the disconnect notification is one-shot.
-            armDisconnectObserver(for: connected)
-            DispatchQueue.main.async {
-                // A link coming back after a switch-off is macOS re-establishing audio for an
-                // earbud that is still being worn, not the user asking for the buds back. It is
-                // not evidence of intent, so it does not clear `isSwitchedOff` — nor is there any
-                // point asserting a link the app has been told to ignore.
-                guard !self.isSwitchedOff else { return }
+        DispatchQueue.main.async {
+            guard self.isRunning, !self.isSwitchedOff, self.connectObserver === notification else { return }
+            if connected.addressString == self.device?.addressString {
+                self.armDisconnectObserver(for: connected)
                 self.assertLinkUp()
-                // Re-read the display name: a new link is the natural moment to notice a rename.
                 self.hasReadDisplayName = false
                 self.refreshConnectionState()
-            }
-            return
-        }
-
-        // A new or different device connected! Check if it is a candidate/supported earbud.
-        guard Self.isCandidateDevice(connected) else { return }
-
-        DispatchQueue.global(qos: .userInitiated).async {
-            let uuid = IOBluetoothSDPUUID(bytes: Self.controlServiceUUID, length: 16)
-            if connected.getServiceRecord(for: uuid) == nil {
-                connected.performSDPQuery(nil)
-                for _ in 0..<20 {
-                    if connected.getServiceRecord(for: uuid) != nil { break }
-                    Thread.sleep(forTimeInterval: 0.05)
-                }
-            }
-
-            DispatchQueue.main.async {
-                FileHandle.standardError.write(Data(
-                    "Detected new device connect: \(connected.nameOrAddress ?? connected.addressString ?? "")\n".utf8))
+            } else if !self.isBusy, !self.isConnected, self.selectedAddress == nil,
+                      ProcessInfo.processInfo.environment["BUDSBAR_ADDRESS"] == nil,
+                      Self.isCandidateDevice(connected) {
                 self.switchDevice(to: connected)
             }
         }
     }
 
     @objc private func deviceDidDisconnect(_ notification: IOBluetoothUserNotification, device disconnected: IOBluetoothDevice) {
-        // Fired means spent — it is one-shot — so nil without unregister is correct here.
-        disconnectObserver = nil
         DispatchQueue.main.async {
-            self.linkAssertedUntil = .distantPast   // a real drop beats any grace window
+            guard self.isRunning, disconnected.addressString == self.device?.addressString,
+                  self.disconnectObserver === notification else { return }
+            self.disconnectObserver = nil
+            self.controlRetry = ControlChannelRetry()
+            self.linkAssertedUntil = .distantPast
+            self.lastFrameAt = .distantPast
             self.closeControlChannel()
             self.refreshConnectionState()
         }
@@ -397,6 +433,18 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
         if device?.addressString == newDevice.addressString && isControlChannelOpen {
             return
         }
+        controlRetry = ControlChannelRetry()
+        sessionID = UUID()
+        isBusy = false
+        isAutoConnecting = false
+        lastFrameAt = .distantPast
+        linkAssertedUntil = .distantPast
+        isConnected = false
+        lastError = nil
+        battery = BatteryState()
+        placement = PlacementState()
+        mode = nil
+        ancLevel = nil
         disconnectObserver?.unregister()
         disconnectObserver = nil
         closeControlChannel()
@@ -431,17 +479,48 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
     }
 
     func selectDevice(address: String) {
+        guard !isBusy else { return }
         if let target = Self.pairedCandidateDevices().first(where: { $0.addressString == address }) {
+            selectedAddress = address
+            UserDefaults.standard.set(address, forKey: "selectedBudsAddress")
             switchDevice(to: target)
         }
     }
 
     func scanForDevices() {
-        if let best = Self.discoverDevice() {
+        guard !isBusy else { return }
+        if let best = preferredDevice() {
             switchDevice(to: best)
         } else {
-            refreshConnectionState()
+            clearSelectedDevice()
         }
+    }
+
+    func clearSelectedDevice() {
+        controlRetry = ControlChannelRetry()
+        sessionID = UUID()
+        disconnectObserver?.unregister()
+        disconnectObserver = nil
+        closeControlChannel()
+        device = nil
+        selectedAddress = nil
+        UserDefaults.standard.removeObject(forKey: "selectedBudsAddress")
+        isBusy = false
+        isAutoConnecting = false
+        isSwitchedOff = false
+        didFailUserConnect = false
+        isConnected = false
+        lastFrameAt = .distantPast
+        linkAssertedUntil = .distantPast
+        hasReadDisplayName = false
+        name = Self.fallbackName
+        deviceInfo = DeviceInfoState()
+        battery = BatteryState()
+        placement = PlacementState()
+        mode = nil
+        ancLevel = nil
+        lastError = nil
+        onStateChange?()
     }
 
     /// Mirrors the name macOS shows in the Bluetooth settings.
@@ -458,6 +537,11 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
     /// is also when a rename would realistically be noticed. The advertised name stands in
     /// meanwhile, and the hardcoded default only shows before either has answered.
     private func syncName() {
+        if let address = device?.addressString,
+           let custom = UserDefaults.standard.string(forKey: "customBudsName.\(address)") {
+            name = custom
+            return
+        }
         if name == Self.fallbackName, let advertised = device?.name, !advertised.isEmpty {
             name = advertised
             deviceInfo.modelName = advertised
@@ -471,6 +555,8 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
             guard let displayName = Self.displayNameFromSystemProfiler(address: address)
             else { return }
             DispatchQueue.main.async {
+                guard self.isRunning, self.device?.addressString == address,
+                      UserDefaults.standard.string(forKey: "customBudsName.\(address)") == nil else { return }
                 if self.name != displayName {
                     self.name = displayName
                     self.deviceInfo.modelName = displayName
@@ -519,7 +605,14 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
     }
 
     func refreshConnectionState() {
+        guard isRunning else { return }
+        if let device, ProcessInfo.processInfo.environment["BUDSBAR_ADDRESS"] == nil,
+           !device.isPaired() {
+            clearSelectedDevice()
+            return
+        }
         syncName()
+        resetUnresponsiveControlChannel(at: Date())
         // A live stream outranks everything else. `isConnected()` under-reports badly — it
         // goes false while the headset link is plainly still up, because the audio side holds
         // its own reference to a device this process has stopped connecting to — and the
@@ -558,11 +651,32 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
             }
             openControlChannel()
         } else {
+            closeControlChannel()
             battery = BatteryState()
             placement = PlacementState()
             mode = nil
             ancLevel = nil
         }
+    }
+
+    func markControlChannelResponsive(at date: Date) {
+        controlRetry = ControlChannelRetry()
+        channelHealth.recordResponse(at: date)
+        isControlChannelOpen = true
+    }
+
+    @discardableResult
+    func resetUnresponsiveControlChannel(at date: Date) -> Bool {
+        guard isControlChannelOpen, channelHealth.hasTimedOut(at: date) else { return false }
+        lastFrameAt = .distantPast
+        linkAssertedUntil = .distantPast
+        closeControlChannel()
+        battery = BatteryState()
+        placement = PlacementState()
+        mode = nil
+        ancLevel = nil
+        lastError = "Earbud controls stopped responding. Reconnecting…"
+        return true
     }
 
     // MARK: - Vendor control channel
@@ -573,97 +687,135 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
         // reopening the panel during those few seconds starts a competing SDP query and a
         // second openRFCOMMChannelAsync, which collide — and every command sent meanwhile is
         // dropped by `send`, which reads as the whole app lagging.
-        guard channel == nil, !isOpening, let device else { return }
+        guard isRunning, !isSwitchedOff, channel == nil, !isOpening,
+              controlRetry.isReady(at: Date()), let device else { return }
         isOpening = true
+        let attempt = UUID()
+        channelAttemptID = attempt
 
-        DispatchQueue.global(qos: .userInitiated).async {
-            // SDP-resolve the channel rather than hardcoding 15, so a firmware
-            // renumber can't silently point us at a different service. The query has to run
-            // in this process at least once or the channel open never completes.
-            device.performSDPQuery(nil)
+        // Cached service records do not prove this asynchronous query has finished.
+        awaitingSDP = true
+        let query = SDPQueryDelegate(attempt: attempt) { [weak self] attempt, device, status in
+            self?.completeSDPQuery(attempt: attempt, device: device, status: status)
+        }
+        sdpQueries[attempt] = query
+        let result = device.performSDPQuery(query)
+        guard result == kIOReturnSuccess else {
+            sdpQueries.removeValue(forKey: attempt)
+            failControlOpen("Service discovery failed (\(Self.describe(result))).")
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+            guard let self, self.channelAttemptID == attempt,
+                  !self.isControlChannelOpen else { return }
+            self.failControlOpen("The earbud control channel timed out.")
+        }
+    }
 
-            // Poll instead of sleeping a flat two seconds: the record usually resolves in
-            // well under that, and the wait used to be paid in full on every connect.
+    private func completeSDPQuery(attempt: UUID, device queriedDevice: IOBluetoothDevice?, status: IOReturn) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.sdpQueries.removeValue(forKey: attempt)
+            guard self.isRunning, !self.isSwitchedOff,
+                  self.channelAttemptID == attempt, self.awaitingSDP, let queriedDevice,
+                  queriedDevice.addressString == self.device?.addressString else { return }
+            self.awaitingSDP = false
+            defer { self.isOpening = false; self.onStateChange?() }
+            guard status == kIOReturnSuccess else {
+                self.failControlOpen("Service discovery failed (\(Self.describe(status))).")
+                return
+            }
             let uuid = IOBluetoothSDPUUID(bytes: Self.controlServiceUUID, length: 16)
-            var record: IOBluetoothSDPServiceRecord?
-            for _ in 0..<40 {
-                record = device.getServiceRecord(for: uuid)
-                if record != nil { break }
-                Thread.sleep(forTimeInterval: 0.05)
+            guard let record = queriedDevice.getServiceRecord(for: uuid) else {
+                self.failControlOpen("The earbuds did not advertise the control service.")
+                return
             }
-
             var channelID: BluetoothRFCOMMChannelID = 0
-            guard let record else {
-                DispatchQueue.main.async {
-                    self.isOpening = false
-                    self.lastError = "control service not found"
-                }
-                return
-            }
             guard record.getRFCOMMChannelID(&channelID) == kIOReturnSuccess else {
-                DispatchQueue.main.async {
-                    self.isOpening = false
-                    self.lastError = "control service has no RFCOMM channel"
-                }
+                self.failControlOpen("The control service has no RFCOMM channel.")
                 return
             }
-
-            DispatchQueue.main.async {
-                defer { self.isOpening = false }
-                var opened: IOBluetoothRFCOMMChannel?
-                let result = device.openRFCOMMChannelAsync(
-                    &opened, withChannelID: channelID, delegate: self)
-                if result == kIOReturnSuccess {
-                    self.channel = opened
-                } else {
-                    // Most likely another host already holds the control channel.
-                    self.lastError = "control channel busy (\(Self.describe(result)))"
-                }
+            var opened: IOBluetoothRFCOMMChannel?
+            let result = queriedDevice.openRFCOMMChannelAsync(
+                &opened, withChannelID: channelID, delegate: self)
+            if result == kIOReturnSuccess, let opened {
+                self.channel = opened
+            } else {
+                self.failControlOpen("Could not open earbud controls (\(Self.describe(result))).")
             }
         }
     }
 
+    private func failControlOpen(_ reason: String) {
+        closeControlChannel()
+        controlRetry.recordFailure(at: Date())
+        lastError = reason + (controlRetry.consecutiveFailures >= 2
+            ? " Retrying automatically. If this persists, pair the earbuds again in Bluetooth Settings."
+            : " Retrying automatically.")
+        onStateChange?()
+    }
+
     private func closeControlChannel() {
-        channel?.close()
+        channelAttemptID = UUID()
+        isOpening = false
+        awaitingSDP = false
+        channelHealth = ControlChannelHealth()
+        let closing = channel
         channel = nil
-        rxBuffer.removeAll()
         isControlChannelOpen = false
+        closing?.setDelegate(nil)
+        closing?.close()
+        pendingWrites.removeAll()
+        rxBuffer.removeAll()
+        finishNoiseCommand()
+        testTimer?.invalidate()
+        testTimer = nil
     }
 
     // MARK: - Noise control
 
     func set(mode requested: NoiseMode) {
-        // Switching to ANC has to name a level, since the level *is* the mode byte. Reusing
-        // the level the buds last reported is what makes the button a no-op for anyone who
-        // has already chosen one on the phone; `encodeSetNoiseMode` falls back to Max when
-        // we have never seen a level (fresh launch, or the buds are on Smart).
-        let level = requested == .noiseCancellation ? (ancLevel ?? .max) : ancLevel
-        if send(BudsProtocol.encodeSetNoiseMode(requested, level: level)) {
-            self.mode = requested
-            if requested == .noiseCancellation && self.ancLevel == nil {
-                self.ancLevel = .max
-            }
-            UserDefaults.standard.set(requested.wire, forKey: "lastNoiseMode")
-            if let level {
-                UserDefaults.standard.set(level.wire, forKey: "lastAncLevel")
-            }
-            if Self.isTracing {
-                FileHandle.standardError.write(Data("MODE set to \(requested.label)\n".utf8))
-            }
-        }
+        requestNoiseMode(requested, level: requested == .noiseCancellation ? (ancLevel ?? .strong) : nil)
     }
 
-    /// Updates ANC level and switches mode to noise cancellation.
     func set(ancLevel requested: ANCLevel) {
-        if send(BudsProtocol.encodeSetNoiseMode(.noiseCancellation, level: requested)) {
-            self.mode = .noiseCancellation
-            self.ancLevel = requested
-            UserDefaults.standard.set(NoiseMode.noiseCancellation.wire, forKey: "lastNoiseMode")
-            UserDefaults.standard.set(requested.wire, forKey: "lastAncLevel")
-            if Self.isTracing {
-                FileHandle.standardError.write(Data("LEVEL set to \(requested.label)\n".utf8))
-            }
+        requestNoiseMode(.noiseCancellation, level: requested)
+    }
+
+    private func requestNoiseMode(_ requested: NoiseMode, level: ANCLevel?) {
+        guard !isChangingNoiseMode else { return }
+        guard isControlChannelOpen, !isBusy else {
+            lastError = "Noise control is not connected yet."
+            onStateChange?()
+            return
         }
+        let packet = BudsProtocol.encodeSetNoiseMode(requested, level: level)
+        lastError = nil
+        pendingNoiseCommand = PendingNoiseCommand(sequence: packet[6], mode: requested, level: level)
+        guard send(packet) else { finishNoiseCommand(); onStateChange?(); return }
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self, self.isChangingNoiseMode else { return }
+            self.finishNoiseCommand()
+            self.lastError = "The earbuds did not confirm the change. Try again."
+            self.onStateChange?()
+        }
+        commandTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: timeout)
+        // Some firmware ACKs a change without pushing its new state. Read it back;
+        // only the returned mode may update the selected segment or confirm the command.
+        let attempt = channelAttemptID
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self, self.channelAttemptID == attempt,
+                  self.pendingNoiseCommand?.sequence == packet[6] else { return }
+            self.queryNoiseMode()
+        }
+        onStateChange?()
+    }
+
+    private func finishNoiseCommand() {
+        commandTimeout?.cancel()
+        commandTimeout = nil
+        pendingNoiseCommand = nil
     }
 
     @discardableResult
@@ -672,11 +824,16 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
         if Self.isTracing {
             FileHandle.standardError.write(Data("TX \(BudsProtocol.hex(packet))\n".utf8))
         }
-        var bytes = packet
-        let result = bytes.withUnsafeMutableBytes { raw in
-            channel.writeAsync(raw.baseAddress, length: UInt16(raw.count), refcon: nil)
-        }
+        nextWriteID &+= 1
+        if nextWriteID == 0 { nextWriteID = 1 }
+        let writeID = nextWriteID
+        let write = PendingBluetoothWrite(packet: packet,
+            noiseCommandID: packet[4] == 0x04 && packet[5] == 0x04 ? pendingNoiseCommand?.id : nil)
+        pendingWrites[writeID] = write
+        let result = channel.writeAsync(UnsafeMutableRawPointer(mutating: write.data.bytes),
+            length: UInt16(write.data.length), refcon: UnsafeMutableRawPointer(bitPattern: writeID))
         if result != kIOReturnSuccess {
+            pendingWrites.removeValue(forKey: writeID)
             lastError = "write failed: \(Self.describe(result))"
             return false
         }
@@ -686,88 +843,72 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
     func rename(to newName: String) {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        guard let address = device?.addressString else { return }
         self.name = trimmed
-        UserDefaults.standard.set(trimmed, forKey: "customBudsName")
+        UserDefaults.standard.set(trimmed, forKey: "customBudsName.\(address)")
         onStateChange?()
     }
-
-    func forgetDevice() {
-        disconnect()
-        device = nil
-        onStateChange?()
-    }
-
-
 
     func queryBattery() {
-        if let standard = StandardBluetoothBatteryReader.shared.readBattery(from: device) {
-            if battery.left == nil { battery.left = standard }
-            if battery.right == nil { battery.right = standard }
-        }
-        guard isControlChannelOpen else { return }
+        guard isConnected, isControlChannelOpen else { return }
         send(BudsProtocol.encodeBatteryQuery())
+        onStateChange?()
+    }
+
+    func queryNoiseMode() {
+        guard isConnected, isControlChannelOpen else { return }
+        send(BudsProtocol.encodeNoiseModeQuery())
+        onStateChange?()
     }
 
     // MARK: - IOBluetoothRFCOMMChannelDelegate
 
     func rfcommChannelOpenComplete(_ channel: IOBluetoothRFCOMMChannel!, status error: IOReturn) {
+        guard isRunning, !isSwitchedOff, let channel, self.channel === channel else { return }
+        defer { onStateChange?() }
         guard error == kIOReturnSuccess else {
-            lastError = "control channel open failed (\(Self.describe(error)))"
-            self.channel = nil
+            failControlOpen("Could not open earbud controls (\(Self.describe(error))).")
             return
         }
-        isControlChannelOpen = true
+        markControlChannelResponsive(at: Date())
         lastError = nil
-        if mode == nil, let savedWire = UserDefaults.standard.object(forKey: "lastNoiseMode") as? UInt8,
-           let savedMode = NoiseMode(wire: savedWire) {
-            mode = savedMode
-        }
-        if ancLevel == nil, let savedWire = UserDefaults.standard.object(forKey: "lastAncLevel") as? UInt8,
-           let savedLevel = ANCLevel(wire: savedWire) {
-            ancLevel = savedLevel
-        }
-        if battery.enclosure == nil,
-           let savedCase = UserDefaults.standard.object(forKey: "lastCaseBattery") as? Int {
-            battery.enclosure = savedCase
-        }
         if Self.isTracing {
             FileHandle.standardError.write(Data("CHANNEL open complete\n".utf8))
         }
         if ProcessInfo.processInfo.environment["BUDSBAR_TEST"] != nil {
             // Give the handshake sent below time to land first.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.startModeTest() }
+            let session = sessionID
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                guard self.isRunning, self.sessionID == session else { return }
+                self.startModeTest()
+            }
         }
         for packet in BudsProtocol.handshake() {
             send(packet)
         }
-        // Poll battery after the handshake has landed
+        // Read initial state after the handshake; opening the panel must not require
+        // changing the mode first just to discover which segment should be selected.
+        let attempt = channelAttemptID
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            self?.queryBattery()
+            guard let self, self.channelAttemptID == attempt else { return }
+            self.queryBattery()
+            self.queryNoiseMode()
         }
     }
 
     func rfcommChannelData(_ channel: IOBluetoothRFCOMMChannel!, data dataPointer: UnsafeMutableRawPointer!, length dataLength: Int) {
+        guard isRunning, !isSwitchedOff, let channel, self.channel === channel,
+              let dataPointer, dataLength > 0 else { return }
         let chunk = Array(UnsafeBufferPointer(
             start: dataPointer.assumingMemoryBound(to: UInt8.self), count: dataLength))
 
-        // The buds go on talking for a while after a switch-off, and acting on that would
-        // walk the app back to connected against the user's wishes. Drop it on the floor,
-        // buffer included, so nothing is half-parsed when the toggle comes back on.
-        guard !isSwitchedOff else {
-            rxBuffer.removeAll()
-            return
-        }
-
-        // Data is the proof the channel is alive, whatever the link bookkeeping believes. A
-        // spurious deviceDidDisconnect tears the channel down on paper while the real one
-        // keeps delivering; without this the app sat deaf behind that teardown, showing
-        // Disconnected and a dead noise-control card while battery reports rolled in.
-        lastFrameAt = Date()
+        // Only data from the current channel can assert a live link.
+        let attempt = channelAttemptID
         if !isControlChannelOpen {
-            isControlChannelOpen = true
-            self.channel = channel
+            markControlChannelResponsive(at: Date())
             refreshConnectionState()
         }
+        guard self.channel === channel, channelAttemptID == attempt else { return }
 
         rxBuffer.append(contentsOf: chunk)
         // Raw trace, for decoding the payloads that are still unknown. Opt-in: the buds
@@ -779,6 +920,8 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
         // RFCOMM delivers arbitrary chunks; frames split across callbacks.
         let frames = BudsProtocol.drainFrames(from: &rxBuffer)
         for frame in frames {
+            lastFrameAt = Date()
+            channelHealth.recordResponse(at: lastFrameAt)
             // Full frame trace: logs every opcode the T310 sends, not just those
             // interpret() already recognises. Essential for mapping a new device.
             if Self.isTracing {
@@ -797,82 +940,51 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
     }
 
     func rfcommChannelClosed(_ channel: IOBluetoothRFCOMMChannel!) {
-        closeControlChannel()
+        guard let channel, self.channel === channel else { return }
+        lastFrameAt = .distantPast
+        if isControlChannelOpen {
+            closeControlChannel()
+            onStateChange?()
+        } else {
+            failControlOpen("The earbud control channel closed while connecting.")
+        }
+    }
+
+    func rfcommChannelWriteComplete(_ channel: IOBluetoothRFCOMMChannel!, refcon: UnsafeMutableRawPointer!, status error: IOReturn) {
+        guard let channel, self.channel === channel, let refcon,
+              let write = pendingWrites.removeValue(forKey: UInt(bitPattern: refcon)) else { return }
+        guard error != kIOReturnSuccess else { return }
+        if write.affects(pendingNoiseCommand) { finishNoiseCommand() }
+        lastError = "Bluetooth write failed: \(Self.describe(error))"
+        onStateChange?()
     }
 
     func apply(_ frame: BudsProtocol.Frame) {
-        if frame.opcode == BudsProtocol.opcodeNoiseModeAck {
-            if Self.isTracing {
-                let status = frame.payload.first.map { String(format: "%02x", $0) } ?? "00"
-                FileHandle.standardError.write(Data("MODE ACK received (status=\(status))\n".utf8))
+        defer { onStateChange?() }
+        if let command = pendingNoiseCommand {
+            switch command.response(to: frame) {
+            case .rejected:
+                finishNoiseCommand()
+                lastError = "The earbuds rejected this noise-control setting."
+            case .confirmed:
+                finishNoiseCommand()
+                lastError = nil
+            case .unrelated: break
             }
         }
-        let isBatteryPayload = frame.opcode == BudsProtocol.opcodeBatteryReport ||
+        let isBatteryPayload = (frame.opcode == BudsProtocol.opcodeBatteryReport && frame.payload.first == 0x00) ||
             (frame.opcode == BudsProtocol.opcodeStatusReport && frame.payload.first == 0x01)
         if isBatteryPayload {
-            let pairs = BudsProtocol.extractBatteryPairs(from: frame.payload)
-            
-            var leftValue: UInt8?
-            var rightValue: UInt8?
-            var caseValue: UInt8?
-            
-            for (id, value) in pairs {
+            // Only explicit flags are evidence of charging. Pair order does not identify
+            // a docked earbud, and missing slots must preserve their own state.
+            for (id, value) in BudsProtocol.extractBatteryPairs(from: frame.payload) {
+                let charging = (value & 0x80) != 0
                 switch id {
-                case 1: leftValue = value
-                case 2: rightValue = value
-                case 3: caseValue = value
+                case 1: battery.isLeftCharging = charging
+                case 2: battery.isRightCharging = charging
+                case 3: battery.isEnclosureCharging = charging
                 default: break
                 }
-            }
-            
-            // Case charging is indicated by bit 7 on slot 3
-            if let cv = caseValue {
-                battery.isEnclosureCharging = (cv & 0x80) != 0
-            }
-            
-            // The case is actively awake and reporting if slot 3 is present and non-zero
-            let isCaseLive = caseValue.map { ($0 & 0x7f) > 0 } ?? false
-            let earbudPairs = pairs.filter { $0.0 == 1 || $0.0 == 2 }
-            
-            // Default: reset charging flags and assume in use
-            battery.isLeftCharging = false
-            battery.isRightCharging = false
-            placement.left = .inUse
-            placement.right = .inUse
-            
-            if isCaseLive {
-                // When an active case is reporting via the pins, determine which bud is in the case:
-                // In BES / TWS protocol, the earbud in the user's ear is the Master (earbudPairs[0]),
-                // and the earbud docked inside the charging case is the Slave (earbudPairs[1]).
-                if earbudPairs.count >= 2 {
-                    let dockedSlot = earbudPairs[1].0
-                    if dockedSlot == 1 {
-                        battery.isLeftCharging = true
-                        placement.left = .inCase
-                    } else if dockedSlot == 2 {
-                        battery.isRightCharging = true
-                        placement.right = .inCase
-                    }
-                } else if earbudPairs.count == 1 {
-                    let singleSlot = earbudPairs[0].0
-                    if singleSlot == 1 {
-                        battery.isLeftCharging = true
-                        placement.left = .inCase
-                    } else if singleSlot == 2 {
-                        battery.isRightCharging = true
-                        placement.right = .inCase
-                    }
-                }
-            }
-            
-            // Explicit bit 7 override if present on any earbud
-            if let lv = leftValue, (lv & 0x80) != 0 {
-                battery.isLeftCharging = true
-                placement.left = .inCase
-            }
-            if let rv = rightValue, (rv & 0x80) != 0 {
-                battery.isRightCharging = true
-                placement.right = .inCase
             }
         }
         for update in BudsProtocol.interpret(frame) {
@@ -884,16 +996,12 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
                     FileHandle.standardError.write(Data("MODE reported \(value.label)\n".utf8))
                 }
                 mode = value
-                UserDefaults.standard.set(value.wire, forKey: "lastNoiseMode")
             case .ancLevel(let value):
                 if ancLevel != value {
                     FileHandle.standardError.write(
                         Data("LEVEL reported \(value?.label ?? "unknown (Smart)")\n".utf8))
                 }
                 ancLevel = value
-                if let value {
-                    UserDefaults.standard.set(value.wire, forKey: "lastAncLevel")
-                }
             case .battery(let slot, let level):
                 if Self.isTracing {
                     FileHandle.standardError.write(
@@ -904,14 +1012,7 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
                 switch slot {
                 case .left: battery.left = level
                 case .right: battery.right = level
-                case .enclosure:
-                    if let level {
-                        battery.enclosure = level
-                        UserDefaults.standard.set(level, forKey: "lastCaseBattery")
-                    } else if battery.enclosure == nil,
-                              let saved = UserDefaults.standard.object(forKey: "lastCaseBattery") as? Int {
-                        battery.enclosure = saved
-                    }
+                case .enclosure: battery.enclosure = level
                 }
 
             case .placement(let slot, let where_):
@@ -924,15 +1025,7 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
                     FileHandle.standardError.write(Data("PLACEMENT right \(where_)\n".utf8))
                     placement.right = where_
                 }
-                // Only on the move into the case, not on every report of it. A bud put away
-                // drops out of the battery report entirely, and an absent slot keeps its last
-                // reading — so the reading it had while in use would stand on the panel
-                // indefinitely. Clearing it once is enough: an awake case goes on reporting
-                // the bud inside it, and the next report fills the value back in within
-                // seconds. A case that has gone to sleep reports nothing, which is when the
-                // stale number used to sit there, and now the cell honestly reads unknown.
-                // When placed in the case, keep the last known battery level so the panel
-                // continues showing the battery percentage and charging state.
+
             }
         }
     }
@@ -952,7 +1045,8 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
             ("Transparency", { [weak self] in self?.set(mode: .transparency) }),
             ("Off", { [weak self] in self?.set(mode: .off) }),
         ]
-        testLog("cycling modes, 3s apart")
+        testTimer?.invalidate()
+        testLog("cycling modes, waiting for each confirmation or timeout")
         testTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             guard let self else { return }
             guard let next = self.testQueue.first else {
@@ -961,6 +1055,7 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
                 self.testTimer = nil
                 return
             }
+            guard !self.isChangingNoiseMode else { return }
             self.testQueue.removeFirst()
             self.testLog("commanding \(next.label)")
             next.send()
@@ -983,5 +1078,20 @@ final class Buds: NSObject, IOBluetoothRFCOMMChannelDelegate, BudsDeviceProtocol
         case kIOReturnNotOpen: return "not open"
         default: return "IOReturn \(code)"
         }
+    }
+}
+
+/// Each asynchronous discovery retains its original identity even after a retry starts.
+final class SDPQueryDelegate: NSObject {
+    let attempt: UUID
+    private let completion: (UUID, IOBluetoothDevice?, IOReturn) -> Void
+
+    init(attempt: UUID, completion: @escaping (UUID, IOBluetoothDevice?, IOReturn) -> Void) {
+        self.attempt = attempt
+        self.completion = completion
+    }
+
+    @objc func sdpQueryComplete(_ device: IOBluetoothDevice!, status: IOReturn) {
+        completion(attempt, device, status)
     }
 }
